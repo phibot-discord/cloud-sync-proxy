@@ -3,6 +3,7 @@ name = "cloud-sync-proxy"
 version = "0.1.0"
 edition = "2021"
 description = "WireGuard endpoint that carries Phigros' TapTap sign-in and save requests to the cloud-sync Worker"
+license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
