@@ -1,0 +1,30 @@
+[Unit]
+Description=cloud-sync-proxy: WireGuard relay for PhiBot Save (Phigros cloud saves)
+Documentation=file:///home/yue/cloud-sync-proxy-src/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=yue
+Group=yue
+WorkingDirectory=/home/yue/phibot-relay
+ExecStart=/home/yue/phibot-relay/cloud-sync-proxy run --data /home/yue/phibot-relay/data
+Restart=always
+RestartSec=2
+
+# It needs the network and to read its own folder, nothing more.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

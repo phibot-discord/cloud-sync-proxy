@@ -1,0 +1,29 @@
+[package]
+name = "cloud-sync-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "WireGuard endpoint that carries Phigros' TapTap sign-in and save requests to the cloud-sync Worker"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+boringtun = "0.6"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.13", features = ["x509-parser"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[profile.release]
+lto = "thin"
+strip = true
