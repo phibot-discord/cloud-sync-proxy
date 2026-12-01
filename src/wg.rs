@@ -147,7 +147,7 @@ impl Endpoint {
                 && self
                     .asked
                     .get(&key)
-                    .map_or(true, |at| at.elapsed() > ASK_AGAIN_AFTER);
+                    .is_none_or(|at| at.elapsed() > ASK_AGAIN_AFTER);
             if matches!(packet, Packet::HandshakeInit(_)) && worth_asking {
                 if self.asked.len() > 10_000 {
                     self.asked.clear();

@@ -19,7 +19,7 @@ use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::{dns, mitm, RELAY, RESOLVER};
@@ -34,6 +34,7 @@ pub struct Shared {
 /// Small enough for any path a tunnel may take.
 const MTU: usize = 1280;
 const MAX_CONNECTIONS: usize = 24;
+const MAX_DNS_IN_FLIGHT: usize = 32;
 /// What one connection may have waiting to go back to the phone.
 const MAX_WAITING: usize = 8 * 1024 * 1024;
 /// A stack with nothing to do is put away; the next packet makes a new one.
@@ -289,6 +290,7 @@ pub async fn run(
     let mut connections: HashMap<([u8; 4], u16), Connection> = HashMap::new();
     let (app_tx, mut from_app) = mpsc::unbounded_channel::<FromApp>();
     let mut next_id = 0u64;
+    let dns_slots = Arc::new(Semaphore::new(MAX_DNS_IN_FLIGHT));
     let mut last_packet = std::time::Instant::now();
 
     loop {
@@ -402,8 +404,13 @@ pub async fn run(
                 last_packet = std::time::Instant::now();
                 match classify(&packet) {
                     Some(Inbound::Dns { from, port, query }) => {
-                        let (send, resolver) = (send.clone(), shared.resolver);
-                        tokio::spawn(async move { send(udp_packet(from, port, &dns::answer(query, resolver).await)) });
+                        if let Ok(permit) = dns_slots.clone().try_acquire_owned() {
+                            let (send, resolver) = (send.clone(), shared.resolver);
+                            tokio::spawn(async move {
+                                send(udp_packet(from, port, &dns::answer(query, resolver).await));
+                                drop(permit);
+                            });
+                        }
                     }
                     Some(Inbound::Tcp { from, port, opening }) => {
                         // smoltcp takes one connection per listening socket, so each opening gets its own.
