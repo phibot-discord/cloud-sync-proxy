@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -22,7 +22,14 @@ pub type Key = [u8; 32];
 pub struct Lease {
     pub key: Key,
     pub left: Duration,
+    pub port: u16,
 }
+
+pub const MAX_PORTS: u16 = 100;
+
+pub type Seen = Arc<Mutex<HashMap<Key, Instant>>>;
+
+const NOTE_EVERY: Duration = Duration::from_secs(60);
 
 /// A key that is not on the list is asked about once, then left alone for this long: a phone
 /// whose tunnel has ended keeps knocking, and must not cost a question each time.
@@ -39,6 +46,7 @@ struct Peer {
     until: Option<Instant>,
     /// Its end of the network, made when its first packet arrives.
     stack: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    noted: Option<Instant>,
 }
 
 struct Endpoint {
@@ -61,6 +69,7 @@ struct Endpoint {
     ended: HashSet<Key>,
     /// The first handshake of a device that was not on the list, kept until the list has been read again.
     held: HashMap<Key, (Vec<u8>, SocketAddr, Instant)>,
+    seen: Seen,
 }
 
 impl Endpoint {
@@ -89,6 +98,7 @@ impl Endpoint {
                 endpoint: None,
                 until,
                 stack: None,
+                noted: None,
             },
         );
         Ok(())
@@ -160,10 +170,20 @@ impl Endpoint {
             }
             return;
         };
-        match peer
+        let result = peer
             .tunnel
-            .decapsulate(Some(from.ip()), data, &mut self.out)
+            .decapsulate(Some(from.ip()), data, &mut self.out);
+        if matches!(
+            result,
+            TunnResult::WriteToNetwork(_) | TunnResult::WriteToTunnelV4(..)
+        ) && peer.noted.is_none_or(|at| at.elapsed() >= NOTE_EVERY)
         {
+            peer.noted = Some(Instant::now());
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.insert(key, Instant::now());
+            }
+        }
+        match result {
             TunnResult::WriteToNetwork(reply) => {
                 let _ = self.socket.send_to(reply, from).await;
                 peer.endpoint = Some(from);
@@ -275,15 +295,13 @@ impl Endpoint {
     }
 }
 
-/// Serves tunnels on `port` until the process ends. `own` are peers that never end; `leases`
-/// brings, each time, the full list of devices the Worker has lent a tunnel; `knock` is told
-/// when a device that is not on that list tries to connect.
-pub async fn run(
+async fn serve_port(
     port: u16,
     secret: Key,
     own: Vec<Key>,
-    mut leases: mpsc::Receiver<Vec<Lease>>,
+    mut leases: mpsc::UnboundedReceiver<Vec<Lease>>,
     knock: mpsc::Sender<()>,
+    seen: Seen,
     shared: Arc<stack::Shared>,
 ) -> Result<()> {
     let socket = UdpSocket::bind(("0.0.0.0", port))
@@ -307,6 +325,7 @@ pub async fn run(
         asked: HashMap::new(),
         ended: HashSet::new(),
         held: HashMap::new(),
+        seen,
     };
     for key in own {
         endpoint.add(key, None)?;
@@ -329,5 +348,120 @@ pub async fn run(
                 endpoint.tick(ticks).await;
             }
         }
+    }
+}
+
+pub struct Ports {
+    pub base: u16,
+    pub open: u16,
+    pub per_port: u32,
+}
+
+impl Ports {
+    fn limit(&self) -> u16 {
+        MAX_PORTS.min(u16::MAX - self.base + 1)
+    }
+
+    fn wanted(&self, count: &HashMap<u16, usize>) -> u16 {
+        let limit = self.limit();
+        let used = count
+            .keys()
+            .filter(|port| **port >= self.base && **port - self.base < limit)
+            .map(|port| port - self.base + 1)
+            .max()
+            .unwrap_or(0);
+        let open = self.open.max(used).clamp(1, limit);
+        let nearly_full = (0..open).all(|i| {
+            count.get(&(self.base + i)).copied().unwrap_or(0) as u64 * 10
+                >= u64::from(self.per_port) * 9
+        });
+        if nearly_full && open < limit {
+            open + 1
+        } else {
+            open
+        }
+    }
+}
+
+/// Serves tunnels on `ports.open` UDP ports from `ports.base` up, one task each, opening more
+/// as the Worker's list fills them, until the process ends. `own` are peers that never end, on the
+/// first port; `leases` brings, each time, the full list of devices the Worker has lent a tunnel;
+/// `knock` is told when a device that is not on that list tries to connect.
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    ports: Ports,
+    secret: Key,
+    own: Vec<Key>,
+    mut leases: mpsc::Receiver<Vec<Lease>>,
+    knock: mpsc::Sender<()>,
+    seen: Seen,
+    shared: Arc<stack::Shared>,
+) -> Result<()> {
+    let mut tasks: HashMap<u16, mpsc::UnboundedSender<Vec<Lease>>> = HashMap::new();
+    let spawn = |port: u16, own: Vec<Key>| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_port(
+            port,
+            secret,
+            own,
+            rx,
+            knock.clone(),
+            seen.clone(),
+            shared.clone(),
+        ));
+        (tx, task)
+    };
+    let (first, mut first_task) = spawn(ports.base, own);
+    tasks.insert(ports.base, first);
+    for i in 1..ports.wanted(&HashMap::new()) {
+        let port = ports.base + i;
+        let (tx, task) = spawn(port, Vec::new());
+        tokio::spawn(report_failure(port, task));
+        tasks.insert(port, tx);
+    }
+    loop {
+        tokio::select! {
+            ended = &mut first_task => {
+                return match ended {
+                    Ok(result) => result,
+                    Err(e) => Err(anyhow!("the first port stopped: {e}")),
+                };
+            }
+            list = leases.recv() => {
+                let Some(list) = list else {
+                    let ended = (&mut first_task).await;
+                    return ended.map_err(|e| anyhow!("the first port stopped: {e}"))?;
+                };
+                let limit = ports.limit();
+                let mut by_port: HashMap<u16, Vec<Lease>> = HashMap::new();
+                for lease in list {
+                    if lease.port >= ports.base && lease.port - ports.base < limit {
+                        by_port.entry(lease.port).or_default().push(lease);
+                    }
+                }
+                let count = by_port.iter().map(|(port, list)| (*port, list.len())).collect();
+                tasks.retain(|_, tx| !tx.is_closed());
+                for i in 0..ports.wanted(&count) {
+                    let port = ports.base + i;
+                    if let std::collections::hash_map::Entry::Vacant(slot) = tasks.entry(port) {
+                        let (tx, task) = spawn(port, Vec::new());
+                        tokio::spawn(report_failure(port, task));
+                        slot.insert(tx);
+                        eprintln!("UDP {port} opened");
+                    }
+                }
+                for (port, tx) in &tasks {
+                    let _ = tx.send(by_port.remove(port).unwrap_or_default());
+                }
+            }
+        }
+    }
+}
+
+async fn report_failure(port: u16, task: tokio::task::JoinHandle<Result<()>>) {
+    match task.await {
+        Ok(Err(e)) => eprintln!("UDP {port} stopped: {e:#}"),
+        Err(e) => eprintln!("UDP {port} stopped: {e}"),
+        Ok(Ok(())) => {}
     }
 }

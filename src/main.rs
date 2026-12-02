@@ -4,7 +4,7 @@
 //! address, where this proxy takes the game's TLS connections under a certificate authority the
 //! phone trusts and passes each request to the Worker. Nothing else is carried.
 //!
-//!   cloud-sync-proxy init --host <address players reach> [--port 21000] [--upstream URL] [--ca FILE]
+//!   cloud-sync-proxy init --host <address players reach> [--port 21000] [--ports 10] [--per-port 1000] [--upstream URL] [--ca FILE]
 //!   PHI_SERVICE_KEY=... cloud-sync-proxy publish      tell the Worker where the proxy is
 //!   cloud-sync-proxy run [--verbose]                    serve tunnels the Worker has lent
 //!   cloud-sync-proxy peer                               a tunnel of your own, for testing
@@ -48,7 +48,19 @@ pub const RELAY: [u8; 4] = [10, 0, 0, 80];
 struct Settings {
     host: String,
     port: u16,
+    #[serde(default = "default_ports")]
+    ports: u16,
+    #[serde(default = "default_per_port")]
+    per_port: u32,
     upstream: String,
+}
+
+fn default_ports() -> u16 {
+    10
+}
+
+fn default_per_port() -> u32 {
+    1000
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +148,20 @@ fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         Some(port) => port.parse().context("--port takes a number")?,
         None => known.as_ref().map_or(21000, |s| s.port),
     };
+    let ports: u16 = match flags.get("ports") {
+        Some(n) => n.parse().context("--ports takes a number")?,
+        None => known.as_ref().map_or(default_ports(), |s| s.ports),
+    };
+    if ports == 0 || ports > wg::MAX_PORTS || u32::from(port) + u32::from(ports) > 65536 {
+        bail!("--ports takes 1 to {} ports that fit after --port", wg::MAX_PORTS);
+    }
+    let per_port: u32 = match flags.get("per-port") {
+        Some(n) => n.parse().context("--per-port takes a number")?,
+        None => known.as_ref().map_or(default_per_port(), |s| s.per_port),
+    };
+    if per_port == 0 || per_port > 100_000 {
+        bail!("--per-port takes 1 to 100000");
+    }
     let upstream = flags
         .get("upstream")
         .cloned()
@@ -146,6 +172,8 @@ fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         serde_json::to_string_pretty(&Settings {
             host: host.clone(),
             port,
+            ports,
+            per_port,
             upstream: upstream.trim_end_matches('/').into(),
         })?,
     )?;
@@ -173,7 +201,10 @@ fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         "  data folder   {}  (private keys: keep it off shared storage)",
         data.0.display()
     );
-    println!("  open          UDP {port} to this server");
+    println!(
+        "  open          UDP {port}-{} to this server ({ports} at first, more as they fill)",
+        port as u32 + u32::from(wg::MAX_PORTS.min(u16::MAX - port + 1)) - 1
+    );
     println!("  then          PHI_SERVICE_KEY=... cloud-sync-proxy publish   (once, and after changing host or port)");
     println!("                cloud-sync-proxy run");
     Ok(())
@@ -188,6 +219,8 @@ async fn publish(data: &Data) -> Result<()> {
     let body = serde_json::json!({
         "host": settings.host,
         "port": settings.port,
+        "ports": settings.ports,
+        "perPort": settings.per_port,
         "serverPublicKey": public_of(data.secret()?),
         "caCert": authority.cert_pem.trim(),
         // The Worker is given only the hash of the key this proxy asks it for tunnels with.
@@ -239,6 +272,11 @@ fn peer(data: &Data) -> Result<()> {
 
 #[derive(Deserialize)]
 struct Listed {
+    #[serde(default)]
+    version: Option<i64>,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
     peers: Vec<ListedPeer>,
 }
 
@@ -247,7 +285,11 @@ struct Listed {
 struct ListedPeer {
     public_key: String,
     seconds_left: f64,
+    #[serde(default)]
+    port: Option<u16>,
 }
+
+const REPORT_EVERY: Duration = Duration::from_secs(3600);
 
 /// Outside the regular reading of the list, a knock may bring one forward this often at most,
 /// and this many times in ten minutes: what a stranger can make this proxy ask the Worker.
@@ -257,22 +299,54 @@ const KNOCKS_PER_TEN_MINUTES: u32 = 30;
 /// Reads the Worker's list of devices that have a tunnel right now: every `every`, and at
 /// once when a device that is not on it knocks, which is how a tunnel made a moment ago works
 /// straight away without the list being read every few seconds.
+#[allow(clippy::too_many_arguments)]
 async fn follow_leases(
     upstream: Arc<mitm::Upstream>,
     relay_key: String,
     every: Duration,
+    base: u16,
+    seen: wg::Seen,
     mut knock: mpsc::Receiver<()>,
     leases: mpsc::Sender<Vec<wg::Lease>>,
 ) {
     let mut failing = false;
     let mut window = Instant::now();
     let mut knocks = 0u32;
+    let mut since: i64 = -1;
+    let mut waiting: HashMap<wg::Key, Instant> = HashMap::new();
+    let mut reported: HashMap<wg::Key, Instant> = HashMap::new();
     loop {
+        if let Ok(mut fresh) = seen.lock() {
+            for (key, at) in fresh.drain() {
+                waiting.insert(key, at);
+            }
+        }
+        let due: Vec<(wg::Key, Instant)> = waiting
+            .iter()
+            .filter(|(key, _)| {
+                reported
+                    .get(*key)
+                    .is_none_or(|at| at.elapsed() >= REPORT_EVERY)
+            })
+            .map(|(key, at)| (*key, *at))
+            .take(5000)
+            .collect();
+        let used: Vec<serde_json::Value> = due
+            .iter()
+            .map(|(key, at)| {
+                serde_json::json!({
+                    "publicKey": STANDARD.encode(key),
+                    "secondsAgo": at.elapsed().as_secs_f64().floor(),
+                })
+            })
+            .collect();
         let asked = async {
             let answer = upstream
                 .client
-                .get(format!("{}/relay/peers", upstream.base))
+                .post(format!("{}/relay/peers", upstream.base))
                 .bearer_auth(&relay_key)
+                .header("content-type", "application/json")
+                .body(serde_json::json!({ "since": since, "used": used }).to_string())
                 .send()
                 .await?
                 .error_for_status()?;
@@ -285,22 +359,34 @@ async fn follow_leases(
                     eprintln!("the Worker answers again");
                 }
                 failing = false;
-                let list: Vec<wg::Lease> = listed
-                    .peers
-                    .iter()
-                    .filter_map(|p| {
-                        Some(wg::Lease {
-                            key: key_from(&p.public_key).ok()?,
-                            left: Duration::try_from_secs_f64(p.seconds_left).ok()?,
+                let now = Instant::now();
+                for (key, _) in &due {
+                    waiting.remove(key);
+                    reported.insert(*key, now);
+                }
+                if reported.len() > 200_000 {
+                    reported.retain(|_, at| at.elapsed() < REPORT_EVERY);
+                }
+                if !listed.unchanged {
+                    let list: Vec<wg::Lease> = listed
+                        .peers
+                        .iter()
+                        .filter_map(|p| {
+                            Some(wg::Lease {
+                                key: key_from(&p.public_key).ok()?,
+                                left: Duration::try_from_secs_f64(p.seconds_left).ok()?,
+                                port: p.port.unwrap_or(base),
+                            })
                         })
-                    })
-                    .collect();
-                if upstream.verbose {
-                    eprintln!("list read: {} tunnel(s) running", list.len());
+                        .collect();
+                    if upstream.verbose {
+                        eprintln!("list read: {} tunnel(s) running", list.len());
+                    }
+                    if leases.send(list).await.is_err() {
+                        return;
+                    }
                 }
-                if leases.send(list).await.is_err() {
-                    return;
-                }
+                since = listed.version.unwrap_or(-1);
             }
             Err(e) => {
                 if !failing {
@@ -369,28 +455,38 @@ async fn run(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
     );
     let (lease_tx, leases) = mpsc::channel(4);
     let (knock_tx, knock) = mpsc::channel(1);
+    let seen: wg::Seen = Default::default();
     match std::fs::read_to_string(data.at("relay.key")) {
         Ok(key) if !flags.contains_key("offline") => {
             tokio::spawn(follow_leases(
                 upstream.clone(),
                 key.trim().to_string(),
                 every,
+                settings.port,
+                seen.clone(),
                 knock,
                 lease_tx,
             ));
         }
         _ => std::mem::forget(lease_tx), // only this proxy's own peers
     }
+    let ports = settings.ports.clamp(1, wg::MAX_PORTS.min(u16::MAX - settings.port + 1));
     eprintln!(
-        "cloud-sync-proxy: UDP {} -> {} ({} peer(s) of its own, names resolved by {})",
+        "cloud-sync-proxy: UDP {}-{} -> {} ({} peer(s) of its own, names resolved by {})",
         settings.port,
+        u32::from(settings.port) + u32::from(ports) - 1,
         settings.upstream,
         own.len(),
         resolver
     );
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let open = wg::Ports {
+        base: settings.port,
+        open: ports,
+        per_port: settings.per_port,
+    };
     tokio::select! {
-        ended = wg::run(settings.port, data.secret()?, own, leases, knock_tx, shared) => ended,
+        ended = wg::run(open, data.secret()?, own, leases, knock_tx, seen, shared) => ended,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = stop.recv() => Ok(()),
     }
@@ -429,7 +525,7 @@ async fn main() -> Result<()> {
         "peer" => peer(&data),
         "run" => run(&data, &flags).await,
         _ => {
-            eprintln!("usage: cloud-sync-proxy [init --host H [--port N] [--upstream URL] [--ca FILE] | publish | run [--verbose] | peer] [--data DIR]");
+            eprintln!("usage: cloud-sync-proxy [init --host H [--port N] [--ports N] [--per-port N] [--upstream URL] [--ca FILE] | publish | run [--verbose] | peer] [--data DIR]");
             std::process::exit(2);
         }
     }
