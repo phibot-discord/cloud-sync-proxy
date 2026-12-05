@@ -37,6 +37,9 @@ const ASK_AGAIN_AFTER: Duration = Duration::from_secs(600);
 /// A first handshake is kept this long for the list to arrive, then answered.
 const HOLD_HANDSHAKE: Duration = Duration::from_secs(8);
 
+const STACK_RX_QUEUE: usize = 256;
+const STACK_TX_QUEUE: usize = 2048;
+
 struct Peer {
     tunnel: Tunn,
     index: u32,
@@ -45,7 +48,7 @@ struct Peer {
     /// None for a peer of this proxy's own (see `peer` in main.rs), which does not end.
     until: Option<Instant>,
     /// Its end of the network, made when its first packet arrives.
-    stack: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    stack: Option<mpsc::Sender<Vec<u8>>>,
     noted: Option<Instant>,
 }
 
@@ -59,7 +62,7 @@ struct Endpoint {
     by_key: HashMap<Key, Peer>,
     by_index: HashMap<u32, Key>,
     last_index: u32,
-    to_tunnels: mpsc::UnboundedSender<(Key, Vec<u8>)>,
+    to_tunnels: mpsc::Sender<(Key, Vec<u8>)>,
     shared: Arc<stack::Shared>,
     out: Vec<u8>,
     /// Tells whoever follows the Worker's list that a device not on it has knocked.
@@ -198,22 +201,23 @@ impl Endpoint {
                 peer.endpoint = Some(from);
                 let mut packet = inner.to_vec();
                 if let Some(stack) = &peer.stack {
-                    match stack.send(packet) {
-                        Ok(()) => return,
-                        Err(put_away) => packet = put_away.0,
+                    match stack.try_send(packet) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                        Err(mpsc::error::TrySendError::Closed(put_away)) => packet = put_away,
                     }
                 }
                 // Its stack was never made, or was put away for having nothing to do.
-                let (to_stack, packets) = mpsc::unbounded_channel();
+                let (to_stack, packets) = mpsc::channel(STACK_RX_QUEUE);
                 let back = self.to_tunnels.clone();
                 tokio::spawn(stack::run(
+                    key,
                     packets,
                     move |packet| {
-                        let _ = back.send((key, packet));
+                        let _ = back.try_send((key, packet));
                     },
                     self.shared.clone(),
                 ));
-                let _ = to_stack.send(packet);
+                let _ = to_stack.try_send(packet);
                 peer.stack = Some(to_stack);
             }
             _ => {}
@@ -309,7 +313,7 @@ async fn serve_port(
         .with_context(|| format!("UDP port {port} could not be opened"))?;
     let secret = StaticSecret::from(secret);
     let public = PublicKey::from(&secret);
-    let (to_tunnels, mut from_stacks) = mpsc::unbounded_channel::<(Key, Vec<u8>)>();
+    let (to_tunnels, mut from_stacks) = mpsc::channel::<(Key, Vec<u8>)>(STACK_TX_QUEUE);
     let mut endpoint = Endpoint {
         socket,
         limiter: RateLimiter::new(&public, 200),
@@ -359,7 +363,8 @@ pub struct Ports {
 
 impl Ports {
     fn limit(&self) -> u16 {
-        MAX_PORTS.min(u16::MAX - self.base + 1)
+        let avail = 65536u32.saturating_sub(u32::from(self.base));
+        avail.min(u32::from(MAX_PORTS)) as u16
     }
 
     fn wanted(&self, count: &HashMap<u16, usize>) -> u16 {

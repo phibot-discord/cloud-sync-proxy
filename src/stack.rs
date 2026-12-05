@@ -8,8 +8,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -22,21 +23,24 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
-use crate::{dns, mitm, RELAY, RESOLVER};
+use crate::{dns, mitm, wg, RELAY, RESOLVER};
 
 /// What every tunnel's stack needs.
 pub struct Shared {
     pub tls: TlsAcceptor,
     pub upstream: Arc<mitm::Upstream>,
     pub resolver: SocketAddr,
+    pub dns_slots: Arc<Semaphore>,
 }
 
 /// Small enough for any path a tunnel may take.
 const MTU: usize = 1280;
 const MAX_CONNECTIONS: usize = 24;
-const MAX_DNS_IN_FLIGHT: usize = 32;
-/// What one connection may have waiting to go back to the phone.
-const MAX_WAITING: usize = 8 * 1024 * 1024;
+const MAX_DNS_IN_FLIGHT: usize = 16;
+/// What one connection may have waiting to go back to the phone (enforced with backpressure).
+const MAX_WAITING: usize = 512 * 1024;
+/// Idle established connections are reaped after this long without traffic.
+const CONN_IDLE: Duration = Duration::from_secs(120);
 /// A stack with nothing to do is put away; the next packet makes a new one.
 const IDLE: Duration = Duration::from_secs(300);
 
@@ -90,12 +94,40 @@ enum FromApp {
     Done(u64),
 }
 
+#[derive(Default)]
+struct OutgoingGate {
+    queued: AtomicUsize,
+    closed: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl OutgoingGate {
+    fn wake(&self) {
+        if let Ok(mut slot) = self.waker.lock() {
+            if let Some(w) = slot.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn release_bytes(&self, n: usize) {
+        self.queued.fetch_sub(n, Ordering::AcqRel);
+        self.wake();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake();
+    }
+}
+
 /// A connection as its handler sees it: bytes from the phone to read, bytes for it to write.
 pub struct Stream {
     id: u64,
     incoming: mpsc::Receiver<Bytes>,
     current: Bytes,
     outgoing: mpsc::UnboundedSender<FromApp>,
+    gate: Arc<OutgoingGate>,
     done: bool,
 }
 
@@ -121,15 +153,40 @@ impl AsyncRead for Stream {
 impl AsyncWrite for Stream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.gate.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let mut queued = self.gate.queued.load(Ordering::Acquire);
+        if queued >= MAX_WAITING {
+            if let Ok(mut slot) = self.gate.waker.lock() {
+                *slot = Some(cx.waker().clone());
+            }
+            if self.gate.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            queued = self.gate.queued.load(Ordering::Acquire);
+            if queued >= MAX_WAITING {
+                return Poll::Pending;
+            }
+        }
+        let room = MAX_WAITING.saturating_sub(queued).clamp(1, 64 * 1024);
+        let take = data.len().min(room);
+        self.gate.queued.fetch_add(take, Ordering::AcqRel);
         match self
             .outgoing
-            .send(FromApp::Data(self.id, Bytes::copy_from_slice(data)))
+            .send(FromApp::Data(self.id, Bytes::copy_from_slice(&data[..take])))
         {
-            Ok(()) => Poll::Ready(Ok(data.len())),
-            Err(_) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            Ok(()) => Poll::Ready(Ok(take)),
+            Err(_) => {
+                self.gate.queued.fetch_sub(take, Ordering::AcqRel);
+                Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            }
         }
     }
 
@@ -161,9 +218,19 @@ struct Connection {
     to_app: Option<mpsc::Sender<Bytes>>,
     /// From the handler, not yet taken by the socket.
     waiting: BytesMut,
+    gate: Arc<OutgoingGate>,
     started: bool,
     app_done: bool,
     opened: std::time::Instant,
+    last_activity: std::time::Instant,
+}
+
+fn valid_client_ip(from: [u8; 4]) -> bool {
+    from[0] != 0
+        && from[0] < 224
+        && from != [255, 255, 255, 255]
+        && from != RELAY
+        && from != RESOLVER
 }
 
 enum Inbound {
@@ -173,8 +240,6 @@ enum Inbound {
         query: Vec<u8>,
     },
     Tcp {
-        from: [u8; 4],
-        port: u16,
         opening: bool,
     },
 }
@@ -192,20 +257,24 @@ fn classify(packet: &[u8]) -> Option<Inbound> {
     }
     let from = [packet[12], packet[13], packet[14], packet[15]];
     let to = [packet[16], packet[17], packet[18], packet[19]];
+    if !valid_client_ip(from) {
+        return None;
+    }
     let payload = &packet[header..total];
     let port = u16::from_be_bytes([payload[0], payload[1]]);
     let to_port = u16::from_be_bytes([payload[2], payload[3]]);
     match packet[9] {
-        17 if to == RESOLVER && to_port == 53 => Some(Inbound::Dns {
+        17 if to == RESOLVER && to_port == 53 && port != 0 => Some(Inbound::Dns {
             from,
             port,
             query: payload[8..].to_vec(),
         }),
-        6 if to == RELAY && to_port == 443 && payload.len() >= 20 => Some(Inbound::Tcp {
-            from,
-            port,
-            opening: payload[13] & 0x12 == 0x02,
-        }),
+        6 if to == RELAY && to_port == 443 && port != 0 && payload.len() >= 20 => {
+            Some(Inbound::Tcp {
+                // Pure SYN (SYN set; ACK, RST, FIN all clear).
+                opening: payload[13] & 0x17 == 0x02,
+            })
+        }
         _ => None,
     }
 }
@@ -265,11 +334,16 @@ fn udp_packet(to: [u8; 4], to_port: u16, payload: &[u8]) -> Vec<u8> {
 /// Runs one tunnel's stack: IP packets out of the tunnel come in on `packets`, and what this end
 /// sends goes to `send`. Ends when the tunnel is closed, or after a while with nothing to do.
 pub async fn run(
-    mut packets: mpsc::UnboundedReceiver<Vec<u8>>,
+    peer_key: wg::Key,
+    mut packets: mpsc::Receiver<Vec<u8>>,
     send: impl Fn(Vec<u8>) + Send + Sync + 'static,
     shared: Arc<Shared>,
 ) {
     let send = Arc::new(send);
+    let peer_ctx = Arc::new(mitm::PeerContext::new(
+        &peer_key,
+        shared.upstream.relay_key_hash.as_deref(),
+    ));
     let mut device = Queue::default();
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = std::time::SystemTime::now()
@@ -287,7 +361,8 @@ pub async fn run(
         .routes_mut()
         .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
     let mut sockets = SocketSet::new(Vec::new());
-    let mut connections: HashMap<([u8; 4], u16), Connection> = HashMap::new();
+    let mut connections: HashMap<u64, Connection> = HashMap::new();
+    let mut active_listen: Option<u64> = None;
     let (app_tx, mut from_app) = mpsc::unbounded_channel::<FromApp>();
     let mut next_id = 0u64;
     let dns_slots = Arc::new(Semaphore::new(MAX_DNS_IN_FLIGHT));
@@ -300,6 +375,9 @@ pub async fn run(
             let mut moved = iface.poll(Instant::now(), &mut device, &mut sockets);
             for connection in connections.values_mut() {
                 let socket = sockets.get_mut::<tcp::Socket>(connection.handle);
+                if active_listen == Some(connection.id) && socket.state() != tcp::State::Listen {
+                    active_listen = None;
+                }
                 if !connection.started
                     && matches!(
                         socket.state(),
@@ -307,6 +385,7 @@ pub async fn run(
                     )
                 {
                     connection.started = true;
+                    connection.last_activity = std::time::Instant::now();
                     let (to_app, incoming) = mpsc::channel(32);
                     connection.to_app = Some(to_app);
                     let stream = Stream {
@@ -314,12 +393,14 @@ pub async fn run(
                         incoming,
                         current: Bytes::new(),
                         outgoing: app_tx.clone(),
+                        gate: connection.gate.clone(),
                         done: false,
                     };
                     tokio::spawn(mitm::serve(
                         stream,
                         shared.tls.clone(),
                         shared.upstream.clone(),
+                        peer_ctx.clone(),
                     ));
                 }
                 let mut handler_gone = false;
@@ -334,6 +415,7 @@ pub async fn run(
                         {
                             Ok(bytes) if !bytes.is_empty() => {
                                 slot.send(bytes);
+                                connection.last_activity = std::time::Instant::now();
                                 moved = true;
                             }
                             _ => break,
@@ -359,6 +441,8 @@ pub async fn run(
                     match socket.send_slice(&connection.waiting) {
                         Ok(n) if n > 0 => {
                             connection.waiting.advance(n);
+                            connection.gate.release_bytes(n);
+                            connection.last_activity = std::time::Instant::now();
                             moved = true;
                         }
                         _ => break,
@@ -377,10 +461,17 @@ pub async fn run(
             let socket = sockets.get_mut::<tcp::Socket>(connection.handle);
             let never_came_up =
                 !connection.started && connection.opened.elapsed() > Duration::from_secs(10);
+            let stalled = connection.started && connection.last_activity.elapsed() > CONN_IDLE;
             let over = socket.state() == tcp::State::Closed
                 || never_came_up
+                || stalled
                 || connection.waiting.len() > MAX_WAITING;
             if over {
+                if active_listen == Some(connection.id) {
+                    active_listen = None;
+                }
+                connection.gate.close();
+                connection.to_app = None;
                 sockets.remove(connection.handle);
             }
             !over
@@ -404,24 +495,41 @@ pub async fn run(
                 last_packet = std::time::Instant::now();
                 match classify(&packet) {
                     Some(Inbound::Dns { from, port, query }) => {
-                        if let Ok(permit) = dns_slots.clone().try_acquire_owned() {
+                        if let (Ok(local_permit), Ok(global_permit)) = (
+                            dns_slots.clone().try_acquire_owned(),
+                            shared.dns_slots.clone().try_acquire_owned(),
+                        ) {
                             let (send, resolver) = (send.clone(), shared.resolver);
                             tokio::spawn(async move {
                                 send(udp_packet(from, port, &dns::answer(query, resolver).await));
-                                drop(permit);
+                                drop(local_permit);
+                                drop(global_permit);
                             });
                         }
                     }
-                    Some(Inbound::Tcp { from, port, opening }) => {
-                        // smoltcp takes one connection per listening socket, so each opening gets its own.
-                        if opening && !connections.contains_key(&(from, port)) && connections.len() < MAX_CONNECTIONS {
+                    Some(Inbound::Tcp { opening }) => {
+                        // Keep at most one listening socket waiting for the next SYN so spoofed SYNs cannot exhaust slots.
+                        if opening && active_listen.is_none() && connections.len() < MAX_CONNECTIONS {
                             let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 32 * 1024]), tcp::SocketBuffer::new(vec![0; 32 * 1024]));
                             socket.set_timeout(Some(smoltcp::time::Duration::from_secs(90)));
+                            socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
                             let here = IpListenEndpoint { addr: Some(IpAddress::v4(RELAY[0], RELAY[1], RELAY[2], RELAY[3])), port: 443 };
                             if socket.listen(here).is_ok() {
                                 next_id += 1;
+                                let now = std::time::Instant::now();
                                 let handle = sockets.add(socket);
-                                connections.insert((from, port), Connection { id: next_id, handle, to_app: None, waiting: BytesMut::new(), started: false, app_done: false, opened: std::time::Instant::now() });
+                                active_listen = Some(next_id);
+                                connections.insert(next_id, Connection {
+                                    id: next_id,
+                                    handle,
+                                    to_app: None,
+                                    waiting: BytesMut::new(),
+                                    gate: Arc::new(OutgoingGate::default()),
+                                    started: false,
+                                    app_done: false,
+                                    opened: now,
+                                    last_activity: now,
+                                });
                             }
                         }
                         device.rx.push_back(packet);
@@ -434,9 +542,12 @@ pub async fn run(
                     FromApp::Data(id, bytes) => (id, Some(bytes)),
                     FromApp::Done(id) => (id, None),
                 };
-                if let Some(connection) = connections.values_mut().find(|c| c.id == id) {
+                if let Some(connection) = connections.get_mut(&id) {
                     match data {
-                        Some(bytes) => connection.waiting.extend_from_slice(&bytes),
+                        Some(bytes) => {
+                            connection.waiting.extend_from_slice(&bytes);
+                            connection.last_activity = std::time::Instant::now();
+                        }
                         None => connection.app_done = true,
                     }
                 }
@@ -446,6 +557,9 @@ pub async fn run(
         if connections.is_empty() && last_packet.elapsed() > IDLE {
             break;
         }
+    }
+    for connection in connections.values() {
+        connection.gate.close();
     }
 }
 

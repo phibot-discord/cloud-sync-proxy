@@ -9,9 +9,25 @@ use tokio::net::UdpSocket;
 
 use crate::{HOSTS, RELAY};
 
+/// Fits inside the tunnel's 1280-byte IPv4 MTU (1280 - 20 IP - 8 UDP = 1252).
+const MAX_DNS_PACKET: usize = 1232;
+
+const BLOCKED_SUFFIXES: [&str; 6] = ["local", "internal", "localhost", "home.arpa", "lan", "arpa"];
+
+fn is_blocked_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches('.');
+    BLOCKED_SUFFIXES
+        .iter()
+        .any(|s| trimmed == *s || trimmed.ends_with(&format!(".{s}")))
+}
+
 /// The first question of a query: its name in lower case, its type, and where it ends.
 fn question(query: &[u8]) -> Option<(String, u16, usize)> {
-    if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) == 0 {
+    if query.len() < 12 || query.len() > MAX_DNS_PACKET {
+        return None;
+    }
+    // Must be a standard query (QR = 0) with at least one question.
+    if query[2] & 0x80 != 0 || u16::from_be_bytes([query[4], query[5]]) == 0 {
         return None;
     }
     let mut at = 12;
@@ -28,10 +44,14 @@ fn question(query: &[u8]) -> Option<(String, u16, usize)> {
         if !name.is_empty() {
             name.push('.');
         }
+        if name.len() + len > 253 {
+            return None;
+        }
         name.push_str(&String::from_utf8_lossy(query.get(at..at + len)?).to_ascii_lowercase());
         at += len;
     }
     let qtype = u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]);
+    let _qclass = u16::from_be_bytes([*query.get(at + 2)?, *query.get(at + 3)?]);
     Some((name, qtype, at + 4))
 }
 
@@ -55,19 +75,25 @@ pub fn local_answer(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn failure(query: &[u8]) -> Vec<u8> {
+fn error_reply(query: &[u8], rcode: u8) -> Vec<u8> {
     let mut out = query[..query.len().min(12)].to_vec();
     out.resize(12, 0);
     out[2] = 0x81;
-    out[3] = 0x82; // server failure
+    out[3] = 0x80 | (rcode & 0x0f);
     out[4..12].fill(0);
     out
 }
 
 /// Answers a DNS query that came through a tunnel.
 pub async fn answer(query: Vec<u8>, upstream: SocketAddr) -> Vec<u8> {
+    let Some((name, _, _)) = question(&query) else {
+        return error_reply(&query, 1); // FORMERR
+    };
     if let Some(local) = local_answer(&query) {
         return local;
+    }
+    if is_blocked_name(&name) {
+        return error_reply(&query, 5); // REFUSED
     }
     let asked = async {
         let socket = UdpSocket::bind(if upstream.is_ipv4() {
@@ -79,14 +105,17 @@ pub async fn answer(query: Vec<u8>, upstream: SocketAddr) -> Vec<u8> {
         .ok()?;
         socket.connect(upstream).await.ok()?;
         socket.send(&query).await.ok()?;
-        let mut reply = vec![0u8; 4096];
+        let mut reply = vec![0u8; MAX_DNS_PACKET + 1];
         let n = socket.recv(&mut reply).await.ok()?;
+        if !(12..=MAX_DNS_PACKET).contains(&n) {
+            return None;
+        }
         reply.truncate(n);
         Some(reply)
     };
     match tokio::time::timeout(Duration::from_secs(4), asked).await {
         Ok(Some(reply)) => reply,
-        _ => failure(&query),
+        _ => error_reply(&query, 2), // SERVFAIL
     }
 }
 

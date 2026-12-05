@@ -30,7 +30,7 @@ use base64::Engine;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 /// The hosts the game signs in and saves through. Routing at the Worker is by path, so all four
 /// can be sent to the one place.
@@ -135,6 +135,20 @@ impl Data {
     }
 }
 
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+fn max_ports_from(port: u16) -> u16 {
+    65536u32
+        .saturating_sub(u32::from(port))
+        .min(u32::from(wg::MAX_PORTS)) as u16
+}
+
 fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
     std::fs::create_dir_all(&data.0)?;
     std::fs::set_permissions(&data.0, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -143,11 +157,19 @@ fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         .get("host")
         .cloned()
         .or(known.as_ref().map(|s| s.host.clone()))
-        .context("--host is needed: the name or address players' phones reach this server at")?;
-    let port = match flags.get("port") {
+        .context("--host is needed: the name or address players' phones reach this server at")?
+        .trim()
+        .to_string();
+    if !valid_host(&host) {
+        bail!("--host must be 1..=253 characters of [A-Za-z0-9.-]");
+    }
+    let port: u16 = match flags.get("port") {
         Some(port) => port.parse().context("--port takes a number")?,
         None => known.as_ref().map_or(21000, |s| s.port),
     };
+    if port == 0 {
+        bail!("--port must be between 1 and 65535");
+    }
     let ports: u16 = match flags.get("ports") {
         Some(n) => n.parse().context("--ports takes a number")?,
         None => known.as_ref().map_or(default_ports(), |s| s.ports),
@@ -203,7 +225,7 @@ fn init(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
     );
     println!(
         "  open          UDP {port}-{} to this server ({ports} at first, more as they fill)",
-        port as u32 + u32::from(wg::MAX_PORTS.min(u16::MAX - port + 1)) - 1
+        u32::from(port) + u32::from(max_ports_from(port)) - 1
     );
     println!("  then          PHI_SERVICE_KEY=... cloud-sync-proxy publish   (once, and after changing host or port)");
     println!("                cloud-sync-proxy run");
@@ -226,7 +248,7 @@ async fn publish(data: &Data) -> Result<()> {
         // The Worker is given only the hash of the key this proxy asks it for tunnels with.
         "relayKeyHash": hex(ring::digest::digest(&ring::digest::SHA256, relay_key.trim().as_bytes()).as_ref()),
     });
-    let upstream = mitm::Upstream::new(&settings.upstream, false)?;
+    let upstream = mitm::Upstream::new(&settings.upstream, false, None)?;
     let answer = upstream
         .client
         .put(format!("{}/relay", upstream.base))
@@ -425,10 +447,18 @@ async fn follow_leases(
 
 async fn run(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
     let settings = data.settings()?;
+    if settings.port == 0 {
+        bail!("settings.json has invalid port 0");
+    }
     let tls = mitm::acceptor(mitm::Authority::from_pem(&read(&data.at("ca.pem"))?)?)?;
+    let relay_key_raw = std::fs::read_to_string(data.at("relay.key")).ok();
+    let relay_key_hash = relay_key_raw.as_deref().map(|k| {
+        hex(ring::digest::digest(&ring::digest::SHA256, k.trim().as_bytes()).as_ref())
+    });
     let upstream = Arc::new(mitm::Upstream::new(
         &settings.upstream,
         flags.contains_key("verbose"),
+        relay_key_hash,
     )?);
     let resolver = match flags.get("dns") {
         Some(address) => address
@@ -440,6 +470,7 @@ async fn run(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         tls,
         upstream: upstream.clone(),
         resolver,
+        dns_slots: Arc::new(Semaphore::new(256)),
     });
     let own = data
         .own_peers()?
@@ -456,8 +487,8 @@ async fn run(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
     let (lease_tx, leases) = mpsc::channel(4);
     let (knock_tx, knock) = mpsc::channel(1);
     let seen: wg::Seen = Default::default();
-    match std::fs::read_to_string(data.at("relay.key")) {
-        Ok(key) if !flags.contains_key("offline") => {
+    match relay_key_raw {
+        Some(key) if !flags.contains_key("offline") => {
             tokio::spawn(follow_leases(
                 upstream.clone(),
                 key.trim().to_string(),
@@ -470,7 +501,7 @@ async fn run(data: &Data, flags: &HashMap<String, String>) -> Result<()> {
         }
         _ => std::mem::forget(lease_tx), // only this proxy's own peers
     }
-    let ports = settings.ports.clamp(1, wg::MAX_PORTS.min(u16::MAX - settings.port + 1));
+    let ports = settings.ports.clamp(1, max_ports_from(settings.port));
     eprintln!(
         "cloud-sync-proxy: UDP {}-{} -> {} ({} peer(s) of its own, names resolved by {})",
         settings.port,

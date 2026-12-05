@@ -8,16 +8,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CustomExtension, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
+use ring::hmac;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -171,10 +172,11 @@ pub struct Upstream {
     pub base: String,
     pub client: reqwest::Client,
     pub verbose: bool,
+    pub relay_key_hash: Option<String>,
 }
 
 impl Upstream {
-    pub fn new(base: &str, verbose: bool) -> Result<Self> {
+    pub fn new(base: &str, verbose: bool, relay_key_hash: Option<String>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -185,7 +187,54 @@ impl Upstream {
             base: base.trim_end_matches('/').to_string(),
             client,
             verbose,
+            relay_key_hash,
         })
+    }
+}
+
+/// Per-peer identity & local /authorize rate limit attached to forwarded requests.
+pub struct PeerContext {
+    tag: String,
+    proof: Option<String>,
+    auth_window: Mutex<(Instant, u32)>,
+}
+
+const AUTHORIZE_LIMIT_PER_MINUTE: u32 = 20;
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl PeerContext {
+    pub fn new(peer_key: &[u8; 32], relay_key_hash: Option<&str>) -> Self {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(b"peer:");
+        ctx.update(peer_key);
+        let tag = hex_lower(&ctx.finish().as_ref()[..8]);
+        let proof = relay_key_hash.map(|hash| {
+            let signing_key = hmac::Key::new(hmac::HMAC_SHA256, hash.as_bytes());
+            hex_lower(hmac::sign(&signing_key, tag.as_bytes()).as_ref())
+        });
+        Self {
+            tag,
+            proof,
+            auth_window: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    fn allow_authorize(&self) -> bool {
+        let Ok(mut state) = self.auth_window.lock() else {
+            return true;
+        };
+        if state.0.elapsed() >= Duration::from_secs(60) {
+            state.0 = Instant::now();
+            state.1 = 0;
+        }
+        if state.1 >= AUTHORIZE_LIMIT_PER_MINUTE {
+            return false;
+        }
+        state.1 += 1;
+        true
     }
 }
 
@@ -225,14 +274,24 @@ async fn forward(
     request: Request<Incoming>,
     upstream: &Upstream,
     host: &str,
+    peer: &PeerContext,
 ) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
-    let Ok(body) = Limited::new(body, MAX_BODY)
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-    else {
-        return plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large\n");
+    if parts.uri.path() == "/authorize" && !peer.allow_authorize() {
+        return plain(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many sign-in attempts\n",
+        );
+    }
+    let body = match tokio::time::timeout(
+        Duration::from_secs(60),
+        Limited::new(body, MAX_BODY).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large\n"),
+        Err(_) => return plain(StatusCode::REQUEST_TIMEOUT, "request body timed out\n"),
     };
     let path = parts
         .uri
@@ -244,16 +303,18 @@ async fn forward(
         format!("{}{}", upstream.base, pack_query(path)),
     );
     for (name, value) in &parts.headers {
-        if !PER_CONNECTION.contains(&name.as_str()) {
+        let lower = name.as_str();
+        if !PER_CONNECTION.contains(&lower) && !lower.starts_with("x-phi-") {
             ask = ask.header(name, value);
         }
     }
-    let answer = match ask
-        .header("x-phi-original-host", host)
-        .body(body)
-        .send()
-        .await
-    {
+    ask = ask.header("x-phi-original-host", host);
+    if let Some(proof) = &peer.proof {
+        ask = ask
+            .header("x-phi-relay-peer", &peer.tag)
+            .header("x-phi-relay-proof", proof);
+    }
+    let mut answer = match ask.body(body).send().await {
         Ok(answer) => answer,
         Err(e) => {
             eprintln!(
@@ -270,11 +331,41 @@ async fn forward(
     };
     let status = answer.status();
     let headers = answer.headers().clone();
-    let Ok(bytes) = answer.bytes().await else {
-        return plain(
-            StatusCode::BAD_GATEWAY,
-            "the save server's answer was cut short\n",
-        );
+    let head = parts.method == Method::HEAD;
+    let bytes = if head {
+        Bytes::new()
+    } else {
+        if answer
+            .content_length()
+            .is_some_and(|len| len > MAX_BODY as u64)
+        {
+            return plain(
+                StatusCode::BAD_GATEWAY,
+                "the save server's answer was too large\n",
+            );
+        }
+        let mut buf = BytesMut::new();
+        loop {
+            match answer.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_BODY {
+                        return plain(
+                            StatusCode::BAD_GATEWAY,
+                            "the save server's answer was too large\n",
+                        );
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return plain(
+                        StatusCode::BAD_GATEWAY,
+                        "the save server's answer was cut short\n",
+                    );
+                }
+            }
+        }
+        buf.freeze()
     };
     if upstream.verbose {
         eprintln!(
@@ -285,8 +376,7 @@ async fn forward(
             status.as_u16()
         );
     }
-    let head = parts.method == Method::HEAD;
-    let mut out = Response::new(Full::new(if head { Bytes::new() } else { bytes }));
+    let mut out = Response::new(Full::new(bytes));
     *out.status_mut() = status;
     for (name, value) in &headers {
         if !PER_CONNECTION.contains(&name.as_str()) || (head && name.as_str() == "content-length") {
@@ -298,8 +388,12 @@ async fn forward(
 
 /// One connection from a tunnel: TLS under the name it asked for, then HTTP/1.1 requests, each
 /// passed to the Worker.
-pub async fn serve<S>(stream: S, tls: TlsAcceptor, upstream: Arc<Upstream>)
-where
+pub async fn serve<S>(
+    stream: S,
+    tls: TlsAcceptor,
+    upstream: Arc<Upstream>,
+    peer: Arc<PeerContext>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(20), tls.accept(stream)).await
@@ -317,9 +411,12 @@ where
     let service = service_fn(move |request| {
         let upstream = upstream.clone();
         let host = host.clone();
-        async move { Ok::<_, Infallible>(forward(request, &upstream, &host).await) }
+        let peer = peer.clone();
+        async move { Ok::<_, Infallible>(forward(request, &upstream, &host, &peer).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(20))
         .serve_connection(TokioIo::new(stream), service)
         .await;
 }

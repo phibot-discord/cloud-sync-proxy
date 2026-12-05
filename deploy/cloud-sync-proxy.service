@@ -11,6 +11,7 @@ WorkingDirectory=/home/yue/phibot-relay
 ExecStart=/home/yue/phibot-relay/cloud-sync-proxy run --data /home/yue/phibot-relay/data
 Restart=always
 RestartSec=2
+LimitNOFILE=65536
 
 # It needs the network and to read its own folder, nothing more.
 NoNewPrivileges=true
